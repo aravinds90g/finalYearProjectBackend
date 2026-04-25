@@ -23,15 +23,6 @@ const {
 // In-memory cache of blocked IPs to avoid repeated DB lookups
 const blockedIPs = new Set();
 
-// Sliding-window DDoS detector per IP
-// At 10 req/sec: WINDOW_SIZE=50 fills in exactly 5 seconds.
-// Block fires when >= BLOCK_HIT_THRESHOLD of those 50 predictions are DDoS.
-// Model detects DDoS ~30% of flows, so threshold=15 fires at ~5 seconds.
-const predWindows = new Map();           // ip -> [{type, conf}]  (last N)
-const WINDOW_SIZE             = 100;     // 10 seconds of DDoS @ 10/sec
-const BLOCK_CONFIDENCE_THRESHOLD = 0.50; // capture even borderline DDoS predictions
-const BLOCK_HIT_THRESHOLD     = 6;       // 6% DDoS rate: DDoS hits ~6 in 100; Normal ~1
-
 const GNN_API_URL = process.env.GNN_API_URL || "http://localhost:5001";
 const RYU_API_URL = process.env.RYU_API_URL || "http://localhost:8080";
 
@@ -82,7 +73,13 @@ router.post("/", async (req, res) => {
   const io = req.app.get("io");   // Socket.IO instance
 
   try {
-    const flow = normalizeFlow(req.body);
+    // ── Check if traffic came from Inline Gateway ────────────────────
+    // In the Inline IPS architecture, the Gateway queries the GNN and 
+    // provides the prediction directly in the payload.
+    const isFromGateway = !!req.body.prediction;
+    const rawFlow = isFromGateway ? req.body.flow : req.body;
+    
+    const flow = normalizeFlow(rawFlow);
 
     // ── Resolve src_ip ────────────────────────────────────────────────
     const socketIP = req.socket.remoteAddress?.replace("::ffff:", "");
@@ -92,78 +89,41 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ error: "Could not determine source IP" });
     }
 
-    // ── Early exit: already-blocked IP ───────────────────────────────
-    if (!blockedIPs.has(flow.src_ip)) {
-      const device = await getDevice(flow.src_ip);
-      if (device && device.is_blocked) {
-        blockedIPs.add(flow.src_ip);
-      }
-    }
-    if (blockedIPs.has(flow.src_ip)) {
-      console.log(`[traffic] Rejected blocked IP: ${flow.src_ip}`);
-      return res.status(403).json({
-        status:      "blocked",
-        attack_type: "DDoS",
-        message:     "Device is blocked by SDN controller",
-      });
-    }
-
-    // ── Call GNN inference API ────────────────────────────────────────
+    // ── Call GNN inference API (Fallback if not inline) ───────────────
     let prediction;
-    try {
-      const gnnRes = await axios.post(`${GNN_API_URL}/predict`, flow, {
-        timeout: 5000,
-      });
-      prediction = gnnRes.data;
-    } catch (gnnErr) {
-      console.warn("[traffic] GNN API unreachable, defaulting to Normal");
-      prediction = {
-        attack_type: "Normal",
-        label_id:    0,
-        confidence:  1.0,
-        all_probs:   { Normal: 1.0, DDoS: 0.0 },
-        blocked:     false,
-      };
+    if (isFromGateway) {
+      prediction = req.body.prediction;
+    } else {
+      try {
+        const gnnRes = await axios.post(`${GNN_API_URL}/predict`, flow, {
+          timeout: 5000,
+        });
+        prediction = gnnRes.data;
+      } catch (gnnErr) {
+        console.warn("[traffic] GNN API unreachable, defaulting to Normal");
+        prediction = {
+          attack_type: "Normal",
+          label_id:    0,
+          confidence:  1.0,
+          all_probs:   { Normal: 1.0, DDoS: 0.0 },
+          blocked:     false,
+        };
+      }
     }
 
     const isAttack   = prediction.label_id === 1;  // 1 = DDoS
     const attackType = prediction.attack_type;      // "Normal" or "DDoS"
     const confidence = prediction.confidence;
     const sdnAction  = SDN_ACTIONS[attackType] || null;
-    let   isBlocked  = false;
+    
+    // In inline IPS, Gateway blocks it instantly. Otherwise, we block if it's an attack.
+    let isBlocked = isFromGateway ? req.body.blocked_by_gateway : isAttack;
 
-    // ── Sliding-window DDoS detection ────────────────────────────────
-    const win = predWindows.get(flow.src_ip) || [];
-    win.push({ type: attackType, conf: confidence });
-    if (win.length > WINDOW_SIZE) win.shift();
-    predWindows.set(flow.src_ip, win);
-
-    // Count high-confidence DDoS hits in the window
-    const hitCount = win.filter(
-      p => p.type === "DDoS" && p.conf >= BLOCK_CONFIDENCE_THRESHOLD
-    ).length;
-
-    const shouldBlock = isAttack
-                        && confidence >= BLOCK_CONFIDENCE_THRESHOLD
-                        && hitCount >= BLOCK_HIT_THRESHOLD;
-
-    console.log(`[traffic] ${flow.src_ip} → ${attackType} conf=${confidence.toFixed(2)} window=${hitCount}/${WINDOW_SIZE}${shouldBlock ? " → BLOCKING" : ""}`);
-
-    // ── SDN: block DDoS source if thresholds met ──────────────────────
-    if (shouldBlock) {
-      // Always block in DB regardless of Ryu availability
-      isBlocked = true;
+    // ── Update Blocked DB Status ──────────────────────────────────────
+    if (isBlocked && !blockedIPs.has(flow.src_ip)) {
       await blockDevice(flow.src_ip);
       blockedIPs.add(flow.src_ip);
-      predWindows.delete(flow.src_ip);
-
-      // Best-effort SDN controller notification
-      try {
-        await axios.post(`${RYU_API_URL}/block/${flow.src_ip}`, {}, { timeout: 3000 });
-        console.log(`[traffic] ✓ SDN + DB blocked ${flow.src_ip} (DDoS conf=${confidence.toFixed(2)})`);
-      } catch (sdnErr) {
-        console.warn(`[traffic] ⚠ Ryu unavailable — DB-only block applied for ${flow.src_ip}`);
-      }
+      console.log(`[traffic] DB recorded block for ${flow.src_ip}`);
     }
 
     // ── Save to MongoDB ───────────────────────────────────────────────
